@@ -1,0 +1,99 @@
+#
+# The acontagent image. It holds only what the box needs before nix exists: the
+# nix installer dependencies, git for the mounted repo, sshd for the way in,
+# and the Claude Code and Mistral Vibe CLIs. The build toolchain itself is NOT
+# in this image. It comes from each repo's own nix dev shell (a flake.nix in
+# the clone), realized into the /nix mount at provision time.
+
+FROM debian:trixie-slim
+
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends \
+      ca-certificates \
+      curl \
+      git \
+      gh \
+      jq \
+      less \
+      openssh-server \
+      procps \
+      ripgrep \
+      xz-utils \
+ && rm -rf /var/lib/apt/lists/*
+
+# Flakes are required by the dev shells of the cloned repos. `build-users-group=`
+# selects the single-user nix mode, which is the mode the provision step installs.
+# /etc/nix stays in the image, so this survives a reset of the /nix mount.
+RUN mkdir -p /etc/nix \
+ && printf 'experimental-features = nix-command flakes\nbuild-users-group =\n' > /etc/nix/nix.conf
+
+# Claude Code for root, the box's only user.
+RUN curl -fsSL https://claude.ai/install.sh | bash
+
+# Mistral Vibe for root, installed as a uv tool so it brings its own Python.
+# uv and the `vibe` executable land in /root/.local/bin, which is on PATH.
+# `--python 3.14` keeps uv off Python versions the dependencies ship no wheels
+# for yet. Vibe's state (~/.vibe) is symlinked onto the state volume by
+# `provision`, so the login survives `acontagent rm`.
+RUN curl -LsSf https://astral.sh/uv/install.sh | sh \
+ && /root/.local/bin/uv tool install --python 3.14 mistral-vibe
+
+# The cargo and rustup homes point into /root/.cache, a box-owned mount. That
+# keeps the toolchain and the build artifacts out of the mounted repo, where
+# they would collide with the host's own macOS build of the same workspace, and
+# it makes them survive `acontagent rm`.
+ENV USER=root
+ENV CARGO_HOME=/root/.cache/cargo
+ENV RUSTUP_HOME=/root/.cache/rustup
+ENV CARGO_TARGET_DIR=/root/.cache/cargo/target
+ENV NIX_SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt
+# Claude Code keeps .claude.json — its account and config state — in HOME, not
+# in ~/.claude, so a container delete took the login with it even though the
+# credentials file sat safely on the state volume. CLAUDE_CONFIG_DIR moves the
+# whole config directory, .claude.json included, onto that volume.
+ENV CLAUDE_CONFIG_DIR=/root/.state/claude
+ENV PATH=/root/.local/bin:/root/.cache/cargo/bin:/root/.nix-profile/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+
+# Three kinds of shell reach the box, and each reads the environment from a
+# different place. `container exec` inherits the ENV above. An `ssh box CMD`
+# shell is neither a login nor an interactive shell, so it reads only what PAM
+# puts in /etc/environment. An interactive `ssh box` is a login shell, where
+# /etc/profile resets PATH for root and /etc/profile.d must set it again.
+# Derive both files from ENV so the three agree.
+#
+# nix.sh appears in the /nix mount after the first provision and exports
+# NIX_PROFILES and the profile PATH. It does nothing unless USER is set, and
+# `container exec` sets no USER, so ENV names root above.
+RUN for v in USER CARGO_HOME RUSTUP_HOME CARGO_TARGET_DIR NIX_SSL_CERT_FILE CLAUDE_CONFIG_DIR PATH; do \
+      printf '%s="%s"\n' "$v" "$(printenv "$v")" >> /etc/environment; \
+      printf 'export %s="%s"\n' "$v" "$(printenv "$v")" >> /etc/profile.d/acontagent.sh; \
+    done \
+ && printf '%s\n' \
+      '[ -f /root/.nix-profile/etc/profile.d/nix.sh ] && . /root/.nix-profile/etc/profile.d/nix.sh' \
+      'if command -v nvim >/dev/null 2>&1; then export GIT_EDITOR=nvim; fi' \
+      >> /etc/profile.d/acontagent.sh
+
+RUN mkdir -p /run/sshd /root/.ssh /root/.cache /root/workspace \
+ && chmod 700 /root/.ssh \
+ && sed -i \
+      -e 's/^#\?PermitRootLogin.*/PermitRootLogin prohibit-password/' \
+      -e 's/^#\?PasswordAuthentication.*/PasswordAuthentication no/' \
+      /etc/ssh/sshd_config
+
+# ssh forwards only TERM. Claude Code identifies the terminal by TERM_PROGRAM
+# and enables its mouse capture and OSC 52 clipboard only for a terminal it
+# recognizes. Without these the box looks like an unknown terminal: the wheel
+# scrolls the scrollback instead of Claude's view, and copying does nothing.
+RUN printf 'AcceptEnv TERM_PROGRAM TERM_PROGRAM_VERSION COLORTERM\n' \
+      >> /etc/ssh/sshd_config
+
+COPY acontagent-init /usr/local/sbin/acontagent-init
+RUN chmod 0755 /usr/local/sbin/acontagent-init
+
+# git runs any git-* found on PATH, so this becomes `git mastersync` in the box.
+# The box clone has no upstream remote, so the script reads and updates the main
+# branch from origin, which the host keeps in sync with upstream.
+COPY git-mastersync /usr/local/bin/git-mastersync
+RUN chmod 0755 /usr/local/bin/git-mastersync
+
+ENTRYPOINT ["/usr/local/sbin/acontagent-init"]

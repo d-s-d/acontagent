@@ -1,0 +1,15 @@
+#!/bin/sh
+#
+# PID 1 of the box. It generates the ssh host keys on first boot, then serves
+# ssh. Everything else is done by `acontagent provision` over `container exec`,
+# so its output is visible and it can run again after a failure.
+
+set -e
+
+# Host keys are generated per box, never baked into the image.
+[ -f /etc/ssh/ssh_host_ed25519_key ] || ssh-keygen -A >/dev/null
+
+mkdir -p /run/sshd /root/.ssh
+chmod 700 /root/.ssh
+
+exec /usr/sbin/sshd -D -e

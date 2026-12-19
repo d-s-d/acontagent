@@ -1,0 +1,1253 @@
+#!/usr/bin/env python3
+#
+# Targets the Python 3 that macOS ships (3.9) and the standard library only, so
+# the tool runs from a checkout with nothing to install.
+"""acontagent runs an isolated dev box on macOS, on Apple's `container` runtime.
+
+The box is a lightweight VM. NOTHING of the host is shared with it. Its four
+mounts all hold box-owned state, and exist only so that state survives a
+rebuild of the image or a delete of the container:
+
+    <workspace volume> -> /root/workspace  the box's own clones
+    <nix volume>       -> /nix             the nix store
+    <state volume>     -> /root/.state     tool state, including the logins
+    <cache volume>     -> /root/.cache     rustup, cargo, build artifacts
+
+The state volume carries every login. `provision` symlinks each tool's default
+location into it (/root/.claude, /root/.config/gh, /root/.vibe), so the tools
+keep their documented paths and a new tool needs one more symlink, not a new
+mount. You sign in inside the box (`claude-login`, `gh-login`, `vibe-login`),
+and the credentials stay there: nothing of this reaches the host filesystem.
+
+The box clones repositories itself (`acontagent clone`) instead of mounting a
+host checkout. A mount would share one `.git` between two machines that disagree
+about absolute paths, so a `git worktree prune` or `git gc` on either side
+would delete the other's.
+
+The box holds no credential of yours. `ssh --agent` forwards a private agent
+holding only the keys you name, for one session, which is how `clone` and
+`git push` authenticate. `gh` uses its own token (see `gh-login`).
+
+The build toolchain is not in the image. It comes from each repo's own nix dev
+shell (a flake.nix in the clone), realized into the /nix mount by `provision`.
+"""
+
+from __future__ import annotations
+
+import argparse
+import contextlib
+import json
+import os
+import re
+import shlex
+import shutil
+import socket
+import subprocess
+import sys
+import time
+from collections.abc import Callable, Iterator
+from pathlib import Path
+from typing import Any, Optional, Union
+
+GUEST_WORKSPACE = "/root/workspace"
+GUEST_NIX = "/nix"
+GUEST_STATE = "/root/.state"
+GUEST_CACHE = "/root/.cache"
+
+HOME = Path.home()
+# The directory holding this script and the Containerfile beside it. Symlinks
+# are resolved, so `acontagent` can sit on PATH as a link to this file: without
+# this, `build` would look for the Containerfile next to the link.
+SCRIPT_DIR = Path(__file__).resolve().parent
+# The box has its own ssh key. `up` creates it when it is missing, so no other
+# key of yours ever reaches the box.
+DEFAULT_PUBKEY = str(HOME / ".ssh" / "acontagent.pub")
+
+CONFIG_FILE = Path(
+    os.environ.get(
+        "ACONTAGENT_CONFIG",
+        os.path.join(
+            os.environ.get("XDG_CONFIG_HOME", str(HOME / ".config")), "acontagent", "config"
+        ),
+    )
+)
+
+
+def box_config_file(name: str) -> Path:
+    """The per-box config file, which adds to and overrides the global one.
+
+    Settings that cannot be shared — the ssh port above all, since only one box
+    can hold one — belong here rather than in the global file.
+    """
+    return CONFIG_FILE.with_name(CONFIG_FILE.name + "." + name)
+
+
+class Die(Exception):
+    """A user-facing error. main() prints it and exits non-zero."""
+
+
+def info(msg: str) -> None:
+    print(f"==> {msg}")
+
+
+def tildify(path: Union[str, Path]) -> str:
+    """Render a leading home directory as `~`, so output carries no user name."""
+    path = str(path)
+    if path == str(HOME):
+        return "~"
+    if path.startswith(str(HOME) + os.sep):
+        return "~" + path[len(str(HOME)) :]
+    return path
+
+
+def expand_home(path: str) -> str:
+    """Expand a leading ~ in a path that came from the config file."""
+    return os.path.expanduser(path)
+
+
+# --------------------------------------------------------------------------
+# Running things
+
+
+def run(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess:
+    """Run a command, inheriting stdio, and raise Die if it fails."""
+    kwargs.setdefault("check", True)
+    try:
+        return subprocess.run(argv, **kwargs)
+    except FileNotFoundError:
+        raise Die(f"command not found: {argv[0]}")
+    except subprocess.CalledProcessError as exc:
+        raise Die(f"`{' '.join(argv[:3])}` failed (exit {exc.returncode})")
+
+
+def run_ok(argv: list[str], **kwargs: Any) -> bool:
+    """True when the command exits zero. Output is discarded."""
+    try:
+        return (
+            subprocess.run(
+                argv,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                **kwargs,
+            ).returncode
+            == 0
+        )
+    except FileNotFoundError:
+        return False
+
+
+def run_out(argv: list[str], **kwargs: Any) -> str:
+    """Stdout of the command, or "" when it fails. For probing."""
+    try:
+        proc = subprocess.run(
+            argv, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, **kwargs
+        )
+    except FileNotFoundError:
+        return ""
+    return proc.stdout if proc.returncode == 0 else ""
+
+
+# --------------------------------------------------------------------------
+# Settings: defaults < config file < environment < CLI flags
+
+
+def load_config_file(path: Path) -> dict[str, str]:
+    """Parse `KEY=value` lines from a config file.
+
+    The file keeps the shell syntax it always had, so existing files work
+    unchanged, but it is parsed rather than sourced: it can set values and
+    nothing else.
+    """
+    settings: dict[str, str] = {}
+    if not path.is_file():
+        return settings
+    for lineno, raw in enumerate(path.read_text().splitlines(), 1):
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        key, sep, value = line.partition("=")
+        key = key.strip()
+        if not sep or not re.fullmatch(r"ACONTAGENT_[A-Z0-9_]+", key):
+            raise Die(
+                f"{tildify(path)}:{lineno}: expected ACONTAGENT_NAME=value, got: {line}"
+            )
+        try:
+            # shlex applies shell quoting rules, so quoted values and trailing
+            # comments behave as they did when the file was sourced.
+            words = shlex.split(value, comments=True)
+        except ValueError as exc:
+            raise Die(f"{tildify(path)}:{lineno}: {exc}")
+        settings[key] = " ".join(words)
+    return settings
+
+
+def peek_name(argv: list[str], config: dict[str, str]) -> str:
+    """The box name, needed before the parser exists so the right per-box
+    config file can be loaded. Mirrors the precedence of every other setting."""
+    for i, arg in enumerate(argv):
+        if arg == "--name" and i + 1 < len(argv):
+            return argv[i + 1]
+        if arg.startswith("--name="):
+            return arg.split("=", 1)[1]
+    return (
+        os.environ.get("ACONTAGENT_NAME")
+        or config.get("ACONTAGENT_NAME")
+        or "acontagent"
+    )
+
+
+def load_config(argv: list[str]) -> dict[str, str]:
+    """Merge the global config file with the per-box one for this box."""
+    config = load_config_file(CONFIG_FILE)
+    name = peek_name(argv, config)
+    box_file = box_config_file(name)
+    box_config = load_config_file(box_file)
+    if "ACONTAGENT_NAME" in box_config:
+        raise Die(
+            f"{tildify(box_file)}: ACONTAGENT_NAME belongs in the global config or "
+            "--name; the file is already chosen by the box name"
+        )
+    config.update(box_config)
+    return config
+
+
+def setting(config: dict[str, str], name: str, fallback: str) -> str:
+    """Read one setting: the environment wins over the file, which wins over
+    the built-in default."""
+    value = os.environ.get(name)
+    if value is None:
+        value = config.get(name)
+    return fallback if value is None or value == "" else value
+
+
+def as_bool(value: object) -> bool:
+    return str(value).strip().lower() in ("1", "true", "yes", "on")
+
+
+# --------------------------------------------------------------------------
+# The container runtime
+
+
+def preflight() -> None:
+    if shutil.which("container") is None:
+        raise Die("the `container` CLI is not on PATH (brew install container)")
+    if not run_ok(["container", "system", "status"]):
+        raise Die(
+            "the container service is not running. Start it with: container system start"
+        )
+
+
+def container_names(all_containers: bool) -> list[str]:
+    argv = ["container", "ls", "--quiet"]
+    if all_containers:
+        argv.insert(2, "--all")
+    return run_out(argv).split()
+
+
+def container_exists(name: str) -> bool:
+    return name in container_names(all_containers=True)
+
+
+def container_running(name: str) -> bool:
+    return name in container_names(all_containers=False)
+
+
+def require_running(args: argparse.Namespace) -> None:
+    if not container_running(args.name):
+        raise Die(f"box '{args.name}' is not running. Run: acontagent up")
+
+
+def port_in_use(port: int) -> bool:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+        try:
+            probe.bind(("127.0.0.1", port))
+            return False
+        except OSError:
+            return True
+
+
+def check_ssh_port(args: argparse.Namespace) -> None:
+    """Only one box can publish a given port, so say which setting to change
+    rather than let the runtime fail with a bare "address already in use"."""
+    if args.ssh_port is None or not port_in_use(args.ssh_port):
+        return
+    holder = next(
+        (
+            other
+            for other in container_names(all_containers=False)
+            if other != args.name
+        ),
+        None,
+    )
+    raise Die(
+        f"port {args.ssh_port} on 127.0.0.1 is already in use"
+        + (f" (box '{holder}' is running)" if holder else "")
+        + f".\n  Give box '{args.name}' its own port in "
+        f"{tildify(box_config_file(args.name))}:\n"
+        f"    ACONTAGENT_SSH_PORT={args.ssh_port + 1}\n"
+        f"  or pass --ssh-port for this run."
+    )
+
+
+def volume_arg(source: str, dest: str, volume_size: str) -> str:
+    """The `--volume` argument for a mount source.
+
+    A `volume:NAME` source names a container volume; anything else is a host
+    directory. Both are created when missing, so a first run does not fail on
+    an absent path or volume.
+    """
+    if source.startswith("volume:"):
+        vol = source[len("volume:") :]
+        if vol not in run_out(["container", "volume", "ls", "--quiet"]).split():
+            run(
+                ["container", "volume", "create", "-s", volume_size, vol],
+                stdout=subprocess.DEVNULL,
+            )
+        return f"{vol}:{dest}"
+    path = Path(expand_home(source))
+    path.mkdir(parents=True, exist_ok=True)
+    return f"{path.resolve()}:{dest}"
+
+
+def resolve_state(args: argparse.Namespace) -> None:
+    """Fill in the mount sources that default to a per-box volume."""
+    for attr in ("workspace", "nix", "state", "cache"):
+        if not getattr(args, attr):
+            setattr(args, attr, f"volume:{args.name}-{attr}")
+
+
+def mounts(args: argparse.Namespace) -> list[tuple[str, str]]:
+    """The four box-owned mounts, as (guest path, host source) pairs."""
+    return [
+        (GUEST_WORKSPACE, args.workspace),
+        (GUEST_NIX, args.nix),
+        (GUEST_STATE, args.state),
+        (GUEST_CACHE, args.cache),
+    ]
+
+
+def print_mounts(args: argparse.Namespace, indent: str) -> None:
+    for guest, source in mounts(args):
+        print(f"{indent}{guest:<16} <- {tildify(source)}")
+
+
+# --------------------------------------------------------------------------
+# ssh
+
+
+def box_ip(name: str) -> str:
+    """The box's own address on the container network, or "" when it has none."""
+    try:
+        data = json.loads(run_out(["container", "inspect", name]) or "[]")
+    except json.JSONDecodeError:
+        return ""
+    for entry in data if isinstance(data, list) else [data]:
+        for network in entry.get("status", {}).get("networks", []):
+            address = network.get("ipv4Address", "")
+            if address:
+                return address.split("/")[0]
+    return ""
+
+
+def resolve_endpoint(args: argparse.Namespace) -> tuple[str, int]:
+    """The address and port that reach the box's sshd.
+
+    The box is reached on its own address on the container network. It also
+    publishes its sshd on 127.0.0.1 when ACONTAGENT_SSH_PORT names a port,
+    which is off by default: the published port is broken in container 1.4.1 on macOS
+    26.7, where the host accepts the connection and never forwards it.
+    """
+    if args.ssh_host != "published":
+        address = box_ip(args.name)
+        if address:
+            return address, 22
+        if args.ssh_host == "ip":
+            raise Die(
+                f"box '{args.name}' has no address on the container network. "
+                "Start it, or publish a port with ACONTAGENT_SSH_PORT."
+            )
+    if args.ssh_port is None:
+        raise Die(
+            f"box '{args.name}' publishes no port. Set ACONTAGENT_SSH_PORT in "
+            f"{tildify(box_config_file(args.name))} and recreate the box, "
+            "or use --ssh-host ip."
+        )
+    return "127.0.0.1", args.ssh_port
+
+
+def ssh_opts(args: argparse.Namespace, port_flag: str, port: int) -> list[str]:
+    """The options ssh and scp share. ssh spells the port -p, scp spells it -P,
+    whose -p means "preserve timestamps"."""
+    opts = [
+        port_flag,
+        str(port),
+        "-o",
+        "StrictHostKeyChecking=no",
+        "-o",
+        "UserKnownHostsFile=/dev/null",
+        "-o",
+        "LogLevel=ERROR",
+    ]
+    key = args.pubkey[: -len(".pub")] if args.pubkey.endswith(".pub") else args.pubkey
+    if Path(key).is_file():
+        # IdentitiesOnly stops ssh from offering every agent key first and
+        # running into MaxAuthTries before it reaches this one.
+        opts += ["-i", key, "-o", "IdentitiesOnly=yes"]
+    return opts
+
+
+def agent_keys(args: argparse.Namespace) -> list[str]:
+    """The keys the scoped agent should hold: the configured ones plus any
+    given with --agent-key."""
+    keys = shlex.split(args.agent_keys or "")
+    keys += args.agent_key or []
+    return keys
+
+
+@contextlib.contextmanager
+def scoped_agent(args: argparse.Namespace) -> Iterator[dict[str, str]]:
+    """Run a private ssh-agent holding only the configured keys.
+
+    Forwarding your normal agent would hand the box every key it holds; this
+    exposes only the keys you named, and the agent dies with this command, so
+    the session bounds how long the box can use them.
+
+    Confirmation (ssh-add -c) is off by default because macOS ships no askpass
+    helper, and without one the confirmation fails and the signature is refused
+    rather than prompted. Install an askpass, then set
+    ACONTAGENT_AGENT_CONFIRM=1.
+    """
+    keys = agent_keys(args)
+    if not keys:
+        raise Die(
+            "--agent needs at least one key: --agent-key PATH, or ACONTAGENT_AGENT_KEYS"
+        )
+
+    out = run_out(["ssh-agent", "-s"])
+    sock = re.search(r"SSH_AUTH_SOCK=([^;]+);", out)
+    pid = re.search(r"SSH_AGENT_PID=(\d+);", out)
+    if not sock or not pid:
+        raise Die("could not start a scoped ssh-agent")
+    env = dict(os.environ, SSH_AUTH_SOCK=sock.group(1), SSH_AGENT_PID=pid.group(1))
+
+    try:
+        add = ["ssh-add"]
+        # Without -t a key lasts as long as the agent, which this command kills
+        # on exit. The session is then the bound, and a long session does not
+        # lose the key halfway through.
+        held = "for the session"
+        if args.agent_lifetime > 0:
+            add += ["-t", str(args.agent_lifetime)]
+            held = f"for {args.agent_lifetime}s"
+        if as_bool(args.agent_confirm):
+            add.append("-c")
+        for key in keys:
+            key = expand_home(key)
+            if not Path(key).is_file():
+                raise Die(f"no such ssh key: {tildify(key)}")
+            if not run_ok(add + [key], env=env):
+                raise Die(f"could not add {tildify(key)} to the scoped agent")
+            info(f"scoped agent holds {tildify(key)} {held}")
+        yield env
+    finally:
+        subprocess.run(
+            ["ssh-agent", "-k"],
+            env=env,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+
+
+def ssh_session(
+    args: argparse.Namespace,
+    remote: Optional[str] = None,
+    forward_agent: bool = False,
+) -> int:
+    """Open an ssh session in the box, or run `remote` there."""
+    require_running(args)
+    host, port = resolve_endpoint(args)
+    argv = ["ssh"] + ssh_opts(args, "-p", port)
+    # Forward the terminal identity. Claude Code recognizes a terminal by
+    # TERM_PROGRAM, and only then captures the mouse wheel for its own view and
+    # copies through OSC 52. ssh sends TERM but nothing else unless asked.
+    for var in ("TERM_PROGRAM", "TERM_PROGRAM_VERSION", "COLORTERM"):
+        argv += ["-o", f"SendEnv={var}"]
+    if remote is not None and sys.stdin.isatty():
+        # A remote command gets no TTY by default, which breaks interactive
+        # logins. Ask for one when this command itself has a terminal.
+        argv.append("-t")
+
+    with contextlib.ExitStack() as stack:
+        env = None
+        if forward_agent:
+            env = stack.enter_context(scoped_agent(args))
+            argv.append("-A")
+        argv.append(f"root@{host}")
+        if remote is not None:
+            argv.append(remote)
+        proc = subprocess.run(argv, env=env)
+    return proc.returncode
+
+
+# --------------------------------------------------------------------------
+# Commands
+
+
+def cmd_build(args: argparse.Namespace) -> None:
+    containerfile = SCRIPT_DIR / "Containerfile"
+    if not containerfile.is_file():
+        raise Die(
+            f"no Containerfile in {SCRIPT_DIR}. Put acontagent on PATH with a symlink "
+            "to the checkout, not a copy."
+        )
+    info(f"building {args.image} from {containerfile}")
+    run(
+        [
+            "container", "build",
+            "--tag", args.image,
+            "--file", str(containerfile),
+            str(SCRIPT_DIR),
+        ]
+    )
+
+
+def cmd_up(args: argparse.Namespace) -> None:
+    if not run_ok(["container", "image", "inspect", args.image]):
+        cmd_build(args)
+
+    if container_running(args.name):
+        info(f"box '{args.name}' is already running")
+    elif container_exists(args.name):
+        info(f"starting existing box '{args.name}'")
+        run(["container", "start", args.name])
+    else:
+        check_ssh_port(args)
+        info(f"creating box '{args.name}'")
+        print_mounts(args, "    ")
+        argv = [
+            "container", "run",
+            "--detach",
+            "--name", args.name,
+            "--cpus", str(args.cpus),
+            "--memory", args.memory,
+        ]
+        for guest, source in mounts(args):
+            argv += ["--volume", volume_arg(source, guest, args.volume_size)]
+        # Publishing is opt-in. The box is reached on its own address, so a
+        # published port adds nothing and makes two boxes fight over one port.
+        if args.ssh_port is not None:
+            argv += ["--publish", f"127.0.0.1:{args.ssh_port}:22"]
+        argv.append(args.image)
+        run(argv)
+
+    wait_ready(args)
+    authorize_key(args)
+    if args.provision:
+        cmd_provision(args)
+    else:
+        info("skipping provisioning (--no-provision)")
+    cmd_status(args)
+
+
+def wait_ready(args: argparse.Namespace) -> None:
+    for _ in range(60):
+        if run_ok(["container", "exec", args.name, "/bin/true"]):
+            return
+        time.sleep(1)
+    raise Die(
+        f"box '{args.name}' did not become ready for `container exec`. "
+        f"See: container logs {args.name}"
+    )
+
+
+def ensure_key(args: argparse.Namespace) -> None:
+    """Create the box's own ed25519 key when it is missing. Only the default
+    key is generated: an explicit --pubkey that does not exist is a typo, not a
+    request for a new key."""
+    pubkey = Path(args.pubkey)
+    if pubkey.is_file():
+        return
+    if args.pubkey != DEFAULT_PUBKEY:
+        raise Die(f"no public key at {tildify(args.pubkey)}")
+    private = str(pubkey)[: -len(".pub")]
+    info(f"creating the box ssh key at {tildify(private)}")
+    (HOME / ".ssh").mkdir(mode=0o700, exist_ok=True)
+    run(
+        ["ssh-keygen", "-t", "ed25519", "-f", private, "-N", "", "-C", "acontagent"],
+        stdout=subprocess.DEVNULL,
+    )
+
+
+def authorize_key(args: argparse.Namespace) -> None:
+    """Push the public key over `container exec` stdin. The key is injected,
+    never mounted, so the box gets no access to ~/.ssh."""
+    ensure_key(args)
+    info(f"authorizing {tildify(args.pubkey)} for root in the box")
+    run(
+        [
+            "container", "exec", "-i", args.name, "/bin/sh", "-c",
+            "cat > /root/.ssh/authorized_keys && chmod 600 /root/.ssh/authorized_keys",
+        ],
+        input=Path(args.pubkey).read_bytes(),
+    )
+
+
+def seed_known_hosts(args: argparse.Namespace) -> None:
+    """Give the box the github.com host keys.
+
+    Without them every git operation over ssh fails with "Host key
+    verification failed" before it can authenticate. The keys are taken from
+    your own known_hosts, so the box inherits a trust decision you already
+    made; ssh-keyscan is the fallback, and it is trust-on-first-use, so it
+    says so.
+    """
+    known = HOME / ".ssh" / "known_hosts"
+    lines = [
+        line
+        for line in run_out(
+            ["ssh-keygen", "-F", "github.com", "-f", str(known)]
+        ).splitlines()
+        if line and not line.startswith("#")
+    ]
+    if not lines:
+        info("github.com is not in your known_hosts; taking it with ssh-keyscan")
+        info(
+            "  verify against https://docs.github.com/authentication/"
+            "keeping-your-account-and-data-secure/githubs-ssh-key-fingerprints"
+        )
+        lines = [
+            line
+            for line in run_out(
+                ["ssh-keyscan", "-t", "rsa,ecdsa,ed25519", "github.com"]
+            ).splitlines()
+            if line and not line.startswith("#")
+        ]
+    if not lines:
+        info("note: could not obtain github.com host keys")
+        return
+    run(
+        [
+            "container", "exec", "-i", args.name, "/bin/sh", "-c",
+            "mkdir -p /root/.ssh && cat >> /root/.ssh/known_hosts && "
+            "sort -u -o /root/.ssh/known_hosts /root/.ssh/known_hosts && "
+            "chmod 600 /root/.ssh/known_hosts",
+        ],
+        input=("\n".join(lines) + "\n").encode(),
+    )
+
+
+# Runs in the box, so it stays shell. Arguments arrive positionally, which
+# keeps values out of the script text.
+PROVISION_SCRIPT = r"""
+set -e
+warm="$1"
+git_user_name="$2"
+git_user_email="$3"
+CONFIG_FILE_HINT="$4"
+
+profile=/nix/var/nix/profiles/per-user/root/profile
+
+if [ ! -e "$profile" ]; then
+    echo "--> installing nix into the /nix mount (single-user, once per mount)"
+    curl -fsSL https://nixos.org/nix/install -o /tmp/nix-install
+    USER=root HOME=/root sh /tmp/nix-install --no-daemon --no-channel-add
+    rm -f /tmp/nix-install
+else
+    echo "--> nix is already installed in the /nix mount"
+fi
+
+# The store survives in the volume, but ~/.nix-profile is a symlink in the
+# container layer and a recreated container starts without it.
+ln -sfn "$profile" /root/.nix-profile
+
+# Point each tool's default location at the state volume, so every login
+# survives `acontagent rm`. Content already written in the container layer is
+# moved in once, never discarded.
+link_state() {
+    src="$1"
+    dst="$2"
+    mkdir -p "$dst" "$(dirname "$src")"
+    [ -L "$src" ] && return 0
+    if [ -d "$src" ]; then
+        cp -a "$src/." "$dst/" 2>/dev/null || true
+        rm -rf "$src"
+    fi
+    ln -s "$dst" "$src"
+    echo "--> $src -> $dst"
+}
+link_state /root/.claude /root/.state/claude
+link_state /root/.config/gh /root/.state/gh
+link_state /root/.config/git /root/.state/git
+link_state /root/.vibe /root/.state/vibe
+
+# Claude Code writes .claude.json — account and config state, separate from the
+# credentials file — into HOME. CLAUDE_CONFIG_DIR (set in the image) moves it
+# onto the state volume; carry an existing one over so the login survives the
+# first `acontagent rm` after this change.
+if [ -f /root/.claude.json ]; then
+    if [ ! -f /root/.state/claude/.claude.json ]; then
+        mv -f /root/.claude.json /root/.state/claude/.claude.json
+        echo "--> moved .claude.json onto the state volume"
+    else
+        # The image ships a seed .claude.json from its own `claude` install.
+        # CLAUDE_CONFIG_DIR makes it dead weight, and keeping it invites it to
+        # be mistaken for real state.
+        rm -f /root/.claude.json
+    fi
+fi
+
+# `git config --global` writes to ~/.gitconfig unless that file is absent and
+# the XDG one exists. Create the XDG file on the state volume and keep
+# ~/.gitconfig away, so the git identity and anything else set in the box
+# survives `acontagent rm`.
+rm -f /root/.gitconfig
+touch /root/.config/git/config
+
+if [ -n "$git_user_name" ]; then
+    git config --global user.name "$git_user_name"
+fi
+if [ -n "$git_user_email" ]; then
+    git config --global user.email "$git_user_email"
+fi
+# Report what git actually has, not what was passed in: an identity set on an
+# earlier run lives in the state volume and is still in force.
+set_name="$(git config --global user.name || true)"
+set_email="$(git config --global user.email || true)"
+if [ -n "$set_name" ] && [ -n "$set_email" ]; then
+    echo "--> git identity: $set_name <$set_email>"
+else
+    echo "--> git identity incomplete: name='$set_name' email='$set_email'"
+    echo "    Commits in the box will fail. Set ACONTAGENT_GIT_USER_NAME and"
+    echo "    ACONTAGENT_GIT_USER_EMAIL in $CONFIG_FILE_HINT"
+fi
+
+# Warm the dev shell of every clone in the workspace that carries a flake.nix
+# at its root, so the toolchain is built before the first real use. A flake
+# that fails to build is skipped, not fatal: the other clones still warm.
+if [ "$warm" != "1" ]; then
+    :
+else
+    . /root/.nix-profile/etc/profile.d/nix.sh
+    warmed=0
+    for flake in /root/workspace/flake.nix /root/workspace/*/flake.nix; do
+        [ -e "$flake" ] || continue
+        dir=$(dirname "$flake")
+        echo "--> warming the dev shell in $dir"
+        nix develop "$dir" --command true \
+            || echo "note: could not warm the dev shell in $dir"
+        warmed=1
+    done
+    if [ "$warmed" = 0 ]; then
+        echo "--> no flake.nix in the workspace yet;"
+        echo "    run \`acontagent clone\`, then \`acontagent provision\`"
+    fi
+fi
+
+echo "--> provisioning done"
+"""
+
+
+def cmd_provision(args: argparse.Namespace) -> None:
+    require_running(args)
+    info(f"provisioning box '{args.name}'")
+    seed_known_hosts(args)
+    run(
+        [
+            "container", "exec", "-i", args.name, "/bin/sh", "-s", "--",
+            "1" if args.warm else "0",
+            args.git_user_name,
+            args.git_user_email,
+            tildify(CONFIG_FILE),
+        ],
+        input=PROVISION_SCRIPT.encode(),
+    )
+
+
+def resolve_repo_url(args: argparse.Namespace) -> str:
+    """What `clone` should clone. Only the URL is taken from the host checkout;
+    nothing of it is mounted or copied."""
+    if args.repo_url:
+        return args.repo_url
+    url = run_out(["git", "remote", "get-url", "origin"]).strip()
+    if not url:
+        raise Die(
+            "no --repo-url given, and the working directory has no git remote 'origin'"
+        )
+    return url
+
+
+def clone_script(args: argparse.Namespace, repo_url: str, target: str) -> str:
+    """The remote command `clone` runs.
+
+    With --upstream-url the clone gets the fork layout: origin is the URL
+    cloned, upstream the one given. Pushing works to both, subject to the
+    keys the scoped agent holds.
+    """
+    q = shlex.quote
+    lines = ["set -e", f"git clone --progress {q(repo_url)} {q(target)}"]
+
+    if args.upstream_url:
+        lines += [
+            f"git -C {q(target)} remote add upstream {q(args.upstream_url)}",
+            f"git -C {q(target)} fetch --quiet upstream "
+            '|| echo "note: could not fetch upstream"',
+        ]
+    lines.append(f"git -C {q(target)} remote -v")
+    return "\n".join(lines)
+
+
+def cmd_clone(args: argparse.Namespace) -> None:
+    """Clone into the workspace over a forwarded scoped agent, so the key is
+    present for this one command and gone afterwards."""
+    require_running(args)
+    if len(args.args) > 2:
+        raise Die("clone takes at most a URL and a directory")
+    if args.args:
+        args.repo_url = args.args[0]
+    repo_url = resolve_repo_url(args)
+
+    directory = args.args[1] if len(args.args) > 1 else None
+    if not directory:
+        directory = repo_url.rstrip("/").rsplit("/", 1)[-1]
+        if directory.endswith(".git"):
+            directory = directory[: -len(".git")]
+    target = f"{GUEST_WORKSPACE}/{directory}"
+
+    if run_ok(
+        ["container", "exec", args.name, "/bin/sh", "-c", f"[ -e {shlex.quote(target)} ]"]
+    ):
+        raise Die(f"{target} already exists in the box")
+
+    info(f"cloning {repo_url} into {target}")
+    rc = ssh_session(args, clone_script(args, repo_url, target), forward_agent=True)
+    if rc != 0:
+        raise Die("clone failed")
+    info("done. Next: acontagent provision   (warms the dev shell)")
+
+
+def cmd_ssh_proxy(args: argparse.Namespace) -> None:
+    """Connect standard input and output to the box's sshd.
+
+    The box takes a new address every time it starts, so a `~/.ssh/config`
+    entry cannot name one. It names this command instead, which resolves the
+    address at connection time.
+    """
+    require_running(args)
+    host, port = resolve_endpoint(args)
+    os.execvp("nc", ["nc", host, str(port)])
+
+
+def cmd_cp(args: argparse.Namespace) -> None:
+    """Copy files between the host and the box. A path names the box when it
+    starts with `box:`, the spelling `docker cp` uses. Directories are copied
+    whole."""
+    require_running(args)
+    if len(args.args) != 2:
+        raise Die(
+            "usage: acontagent cp SRC DST   "
+            f"(a box path is box:/path, e.g. box:{GUEST_WORKSPACE}/myrepo)"
+        )
+    src, dst = args.args
+    src_remote = src.startswith("box:")
+    dst_remote = dst.startswith("box:")
+
+    if not src_remote and not dst_remote:
+        raise Die(
+            "neither path names the box. Prefix the box side with box:, "
+            "e.g. acontagent cp ./f box:/root/"
+        )
+    if src_remote and dst_remote:
+        raise Die("both paths name the box. Copy inside it with: acontagent ssh -- cp SRC DST")
+
+    host, port = resolve_endpoint(args)
+    # A `box:` path without a leading / is relative to the box's home.
+    remote_src = f"root@{host}:" + src[len("box:") :] if src_remote else src
+    remote_dst = f"root@{host}:" + dst[len("box:") :] if dst_remote else dst
+
+    info(f"copying {src} -> {dst}")
+    run(["scp", "-r"] + ssh_opts(args, "-P", port) + [remote_src, remote_dst])
+
+
+def cmd_claude_login(args: argparse.Namespace) -> None:
+    """Sign in to Claude inside the box. The browser step happens on your Mac,
+    but the credentials are written in the box, on the state volume."""
+    require_running(args)
+    if not sys.stdin.isatty():
+        raise Die("claude-login needs a terminal: run it from your shell, not a pipe")
+    info("signing in to Claude inside the box; open the printed URL on this Mac")
+    ssh_session(args, "claude auth login")
+    ssh_session(args, "claude auth status")
+
+
+def cmd_vibe_login(args: argparse.Namespace) -> None:
+    """Sign in to Mistral Vibe inside the box. The browser step happens on your
+    Mac, but the credentials are written in the box, on the state volume."""
+    require_running(args)
+    if not sys.stdin.isatty():
+        raise Die("vibe-login needs a terminal: run it from your shell, not a pipe")
+    info("signing in to Mistral Vibe inside the box; open the printed URL on this Mac")
+    ssh_session(args, "vibe --setup")
+
+
+def cmd_gh_login(args: argparse.Namespace) -> None:
+    """Authenticate gh from a token kept in the macOS keychain.
+
+    The token goes straight into the box over stdin: never to host disk, never
+    into the image, and never into `container inspect` (which an -e GH_TOKEN
+    would expose).
+    """
+    require_running(args)
+    token = run_out(
+        ["security", "find-generic-password", "-s", args.gh_keychain_item, "-w"]
+    ).strip()
+    if not token:
+        raise Die(
+            f"no token in keychain item '{args.gh_keychain_item}'. Store one with:\n"
+            f'    security add-generic-password -s {args.gh_keychain_item} -a "$USER" -w\n'
+            "  Use a fine-grained PAT limited to the repos the box needs."
+        )
+    run(
+        ["container", "exec", "-i", args.name, "gh", "auth", "login", "--with-token"],
+        input=token.encode(),
+    )
+    info("gh is authenticated in the box (token lives in the container layer;")
+    info("  `acontagent rm` discards it, this command puts it back)")
+
+
+def cmd_ssh(args: argparse.Namespace) -> None:
+    remote = " ".join(args.args) if args.args else None
+    sys.exit(ssh_session(args, remote, forward_agent=args.agent))
+
+
+def cmd_exec(args: argparse.Namespace) -> None:
+    require_running(args)
+    if not args.args:
+        raise Die("nothing to run. Usage: acontagent exec -- CMD ...")
+    argv = ["container", "exec", "--interactive", "--workdir", GUEST_WORKSPACE]
+    # Ask for a TTY only when there is one, so scripted use works.
+    if sys.stdin.isatty():
+        argv.append("--tty")
+    argv += [args.name] + args.args
+    sys.exit(subprocess.run(argv).returncode)
+
+
+def cmd_status(args: argparse.Namespace) -> None:
+    if container_running(args.name):
+        state = "running"
+    elif container_exists(args.name):
+        state = "stopped"
+    else:
+        state = "absent"
+    private_key = (
+        args.pubkey[: -len(".pub")] if args.pubkey.endswith(".pub") else args.pubkey
+    )
+    host, port = resolve_endpoint(args) if state == "running" else ("", 22)
+    print()
+    print(f"box '{args.name}' is {state}")
+    print(f"  image         {args.image}")
+    print_mounts(args, "  ")
+    if host:
+        via = "container network" if host != "127.0.0.1" else "published port"
+        print(f"  ssh           root@{host}:{port} ({via})")
+    print(
+        f"""
+  clone        acontagent clone                    (scoped agent, one session)
+  shell        acontagent ssh
+  in the box   cd ~/workspace/<repo> && nix develop
+  push         acontagent ssh --agent -- 'cd ~/workspace/<repo> && git push'
+  claude       acontagent ssh, then run `claude` and log in once. The login is
+               kept in the {GUEST_STATE} volume and survives `acontagent rm`.
+  vibe         acontagent vibe-login, then run `vibe`. The login is kept in the
+               {GUEST_STATE} volume and survives `acontagent rm`.
+
+  For the Claude Code app or VS Code Remote-SSH, add to ~/.ssh/config. The
+  box takes a new address every time it starts, so the entry asks acontagent for
+  it instead of naming one:
+
+    Host {args.name}
+        User root
+        ProxyCommand {SCRIPT_DIR / "acontagent"} ssh-proxy --name {args.name}
+        IdentityFile {tildify(private_key)}
+        IdentitiesOnly yes
+        StrictHostKeyChecking no
+        UserKnownHostsFile /dev/null
+        ServerAliveInterval 60"""
+    )
+
+
+def cmd_down(args: argparse.Namespace) -> None:
+    if not container_exists(args.name):
+        raise Die(f"no box named '{args.name}'")
+    info(f"stopping box '{args.name}'")
+    run(["container", "stop", args.name])
+
+
+def cmd_rm(args: argparse.Namespace) -> None:
+    if not container_exists(args.name):
+        raise Die(f"no box named '{args.name}'")
+    if container_running(args.name):
+        run(["container", "stop", args.name])
+    info(f"deleting container '{args.name}' (every mount survives)")
+    run(["container", "delete", args.name])
+
+
+COMMANDS: dict[str, tuple[Callable[[argparse.Namespace], None], str]] = {
+    "build": (cmd_build, "Build the box image from the Containerfile."),
+    "up": (cmd_up, "Build if needed, then create/start the box and provision it."),
+    "provision": (
+        cmd_provision,
+        "Install nix into the /nix mount and prepare the box (idempotent).",
+    ),
+    "cp": (cmd_cp, "Copy files between host and box (box paths: box:/path)."),
+    "clone": (
+        cmd_clone,
+        f"Clone a repo into {GUEST_WORKSPACE}, with the scoped agent forwarded.",
+    ),
+    "claude-login": (cmd_claude_login, "Sign in to Claude inside the box (interactive)."),
+    "vibe-login": (
+        cmd_vibe_login,
+        "Sign in to Mistral Vibe inside the box (interactive).",
+    ),
+    "gh-login": (
+        cmd_gh_login,
+        "Authenticate `gh` in the box from a token in the macOS keychain.",
+    ),
+    "ssh": (cmd_ssh, "Open an ssh session in the box, or run CMD after `--`."),
+    "exec": (cmd_exec, "Run a command in the box over `container exec`."),
+    "ssh-proxy": (
+        cmd_ssh_proxy,
+        "Pipe stdin/stdout to the box's sshd, for a ProxyCommand entry.",
+    ),
+    "status": (cmd_status, "Show the box state, its mounts, and how to connect."),
+    "down": (cmd_down, "Stop the box. All mounts and container state survive."),
+    "rm": (cmd_rm, "Stop and delete the container. Every mount survives."),
+}
+
+
+# --------------------------------------------------------------------------
+# CLI
+
+
+def build_parser(config: dict[str, str]) -> argparse.ArgumentParser:
+    def s(name: str, fallback: str) -> str:
+        return setting(config, name, fallback)
+
+    name = s("ACONTAGENT_NAME", "acontagent")
+
+    epilog = f"""\
+Config files, in increasing precedence [ACONTAGENT_CONFIG sets the first]:
+
+  {tildify(CONFIG_FILE)}           every box
+  {tildify(box_config_file("<name>"))}    the box called <name>
+
+They hold `ACONTAGENT_*` assignments in shell syntax, and comments:
+
+  ACONTAGENT_CPUS=8
+  ACONTAGENT_MEMORY=16G
+  ACONTAGENT_AGENT_KEYS="~/.ssh/github.com ~/.ssh/other_key"
+  ACONTAGENT_GIT_USER_NAME="Your Name"
+  ACONTAGENT_GIT_USER_EMAIL="you@example.com"
+
+A setting that cannot be shared belongs in the per-box file, the ssh port above
+all: only one box can hold a port, so a second box needs its own.
+
+  $ cat {tildify(box_config_file("testbox"))}
+  ACONTAGENT_SSH_PORT=2223
+  $ acontagent up --name testbox      # and `acontagent ssh --name testbox` follows
+
+An ACONTAGENT_* environment variable overrides both files; a CLI flag overrides all.
+
+A mount source is a host directory (created if missing) or `volume:NAME` for a
+named container volume.
+"""
+
+    # Every option is accepted with every command, as it always has been, so
+    # they live on a parent parser rather than on each subparser.
+    common = argparse.ArgumentParser(add_help=False)
+    common.add_argument(
+        "--name", default=name, help=f"box + container name [ACONTAGENT_NAME={name}]"
+    )
+    common.add_argument(
+        "--image",
+        default=s("ACONTAGENT_IMAGE", "acontagent:latest"),
+        help="image reference [ACONTAGENT_IMAGE]",
+    )
+    common.add_argument(
+        "--repo-url",
+        default=s("ACONTAGENT_REPO_URL", ""),
+        help="what `clone` clones (default: the origin URL of the git checkout "
+        "you run the command from) [ACONTAGENT_REPO_URL]",
+    )
+    common.add_argument(
+        "--upstream-url",
+        default=s("ACONTAGENT_UPSTREAM_URL", ""),
+        help="upstream remote for the clone, added alongside origin "
+        "(default: none) [ACONTAGENT_UPSTREAM_URL]",
+    )
+    # The volume-backed mounts are named after the box, so their defaults are
+    # filled in by resolve_state() once --name is known.
+    common.add_argument(
+        "--workspace",
+        default=s("ACONTAGENT_WORKSPACE", ""),
+        help=f"source for {GUEST_WORKSPACE} "
+        f"[ACONTAGENT_WORKSPACE, default volume:<name>-workspace]",
+    )
+    common.add_argument(
+        "--nix",
+        default=s("ACONTAGENT_NIX", ""),
+        help=f"source for {GUEST_NIX} [ACONTAGENT_NIX, default volume:<name>-nix]",
+    )
+    common.add_argument(
+        "--state",
+        default=s("ACONTAGENT_STATE", ""),
+        help=f"source for {GUEST_STATE} [ACONTAGENT_STATE, default volume:<name>-state]",
+    )
+    common.add_argument(
+        "--cache",
+        default=s("ACONTAGENT_CACHE", ""),
+        help=f"source for {GUEST_CACHE} [ACONTAGENT_CACHE, default volume:<name>-cache]",
+    )
+    common.add_argument(
+        "--volume-size",
+        default=s("ACONTAGENT_VOLUME_SIZE", "100G"),
+        help="size of a volume this tool creates [ACONTAGENT_VOLUME_SIZE]",
+    )
+    common.add_argument(
+        "--cpus", type=int, default=int(s("ACONTAGENT_CPUS", "4")), help="vCPUs [ACONTAGENT_CPUS]"
+    )
+    common.add_argument(
+        "--memory",
+        default=s("ACONTAGENT_MEMORY", "8G"),
+        help="memory, e.g. 8G [ACONTAGENT_MEMORY]",
+    )
+    ssh_port = s("ACONTAGENT_SSH_PORT", "")
+    common.add_argument(
+        "--ssh-port",
+        type=int,
+        default=int(ssh_port) if ssh_port else None,
+        help="also publish the box's sshd on this port of 127.0.0.1. Unset by "
+        "default: the box is reached on its own address, and a published port "
+        "would make two boxes fight over it [ACONTAGENT_SSH_PORT]",
+    )
+    common.add_argument(
+        "--ssh-host",
+        choices=("auto", "ip", "published"),
+        default=s("ACONTAGENT_SSH_HOST", "auto"),
+        help="how to reach the box: `ip` on the container network, `published` "
+        "on 127.0.0.1, or `auto` for the address when the box has one "
+        "[ACONTAGENT_SSH_HOST]",
+    )
+    common.add_argument(
+        "--pubkey",
+        default=expand_home(s("ACONTAGENT_SSH_PUBKEY", DEFAULT_PUBKEY)),
+        help="public key to authorize; the default key is created with "
+        "ssh-keygen when it does not exist [ACONTAGENT_SSH_PUBKEY]",
+    )
+    common.add_argument(
+        "--git-user-name",
+        default=s("ACONTAGENT_GIT_USER_NAME", ""),
+        help="author name for commits made in the box [ACONTAGENT_GIT_USER_NAME]",
+    )
+    common.add_argument(
+        "--git-user-email",
+        default=s("ACONTAGENT_GIT_USER_EMAIL", ""),
+        help="author email for commits made in the box [ACONTAGENT_GIT_USER_EMAIL]",
+    )
+    common.add_argument(
+        "--agent",
+        action="store_true",
+        help="`ssh` only: forward a private agent holding just the configured "
+        "keys, for that one session",
+    )
+    common.add_argument(
+        "--agent-key",
+        action="append",
+        metavar="PATH",
+        help="add this key to that agent (repeatable) [ACONTAGENT_AGENT_KEYS]",
+    )
+    common.add_argument(
+        "--agent-keys", default=s("ACONTAGENT_AGENT_KEYS", ""), help=argparse.SUPPRESS
+    )
+    common.add_argument(
+        "--agent-lifetime",
+        type=int,
+        default=int(s("ACONTAGENT_AGENT_LIFETIME", "0")),
+        help="seconds a key stays in the scoped agent. 0, the default, keeps "
+        "it for the whole session [ACONTAGENT_AGENT_LIFETIME]",
+    )
+    common.add_argument(
+        "--agent-confirm", default=s("ACONTAGENT_AGENT_CONFIRM", "0"), help=argparse.SUPPRESS
+    )
+    common.add_argument(
+        "--no-warm",
+        dest="warm",
+        action="store_false",
+        default=as_bool(s("ACONTAGENT_WARM", "1")),
+        help="skip the warm-up in `provision` that builds the nix dev shell "
+        "of every workspace clone with a flake.nix [ACONTAGENT_WARM]",
+    )
+    common.add_argument(
+        "--no-provision",
+        dest="provision",
+        action="store_false",
+        default=as_bool(s("ACONTAGENT_PROVISION", "1")),
+        help="`up` only starts the box; run `provision` yourself",
+    )
+    common.add_argument(
+        "--gh-keychain-item",
+        default=s("ACONTAGENT_GH_KEYCHAIN_ITEM", "acontagent-gh"),
+        help="keychain item holding the gh token [ACONTAGENT_GH_KEYCHAIN_ITEM]",
+    )
+
+    parser = argparse.ArgumentParser(
+        prog="acontagent",
+        description="acontagent — isolated dev box on macOS (Apple container)",
+        epilog=epilog,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    subparsers = parser.add_subparsers(dest="command", metavar="<command>")
+    for cmd, (func, help_text) in COMMANDS.items():
+        sub = subparsers.add_parser(
+            cmd, parents=[common], help=help_text, description=help_text
+        )
+        sub.add_argument("args", nargs="*", help=argparse.SUPPRESS)
+        sub.set_defaults(func=func)
+    return parser
+
+
+def main(argv: list[str]) -> int:
+    # Subprocesses write straight to fd 1, so our own prints must not sit in a
+    # buffer: piped output would otherwise show them out of order.
+    sys.stdout.reconfigure(line_buffering=True)
+
+    # Split on the first `--` ourselves: everything after it is the remote
+    # command for `ssh`/`exec`, and must not be parsed as options.
+    remainder: list[str] = []
+    try:
+        cut = argv.index("--")
+        argv, remainder = argv[:cut], argv[cut + 1 :]
+    except ValueError:
+        pass
+
+    config = load_config(argv)
+    parser = build_parser(config)
+    args = parser.parse_args(argv)
+    if not args.command:
+        parser.print_help()
+        return 0
+    args.args = list(args.args) + remainder
+    resolve_state(args)
+
+    preflight()
+    args.func(args)
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main(sys.argv[1:]))
+    except Die as exc:
+        print(f"acontagent: {exc}", file=sys.stderr)
+        sys.exit(1)
+    except KeyboardInterrupt:
+        sys.exit(130)

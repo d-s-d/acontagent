@@ -1,0 +1,81 @@
+#!/bin/bash
+#
+# Update the repository's main branch from upstream and push it to origin.
+#
+# The main branch is updated wherever it already lives: in the worktree that
+# has it checked out, or as a plain ref when no worktree does. The worktree you
+# run this from never changes its HEAD, so you can run it from a feature branch
+# and then rebase:
+#
+#     git mastersync && git rebase main
+
+set -e
+
+COLOR=$(tput setaf 12 2>/dev/null || true)
+RESET=$(tput sgr0 2>/dev/null || true)
+
+log() {
+    echo "$COLOR=======> $@ $RESET"
+}
+
+die() {
+    echo "git-mastersync: $*" >&2
+    exit 1
+}
+
+# Print the worktree path that has $1 checked out, or nothing.
+worktree_of_branch() {
+    git worktree list --porcelain | awk -v want="branch refs/heads/$1" '
+        /^worktree /  { path = substr($0, 10) }
+        $0 == want    { print path; exit }
+    '
+}
+
+# Fork layout: upstream holds the truth, origin is the fork. A repo without an
+# upstream remote uses origin for both, and then has nothing to push.
+upstream_remote="upstream"
+git remote get-url upstream >/dev/null 2>&1 || upstream_remote="origin"
+
+# Ask the refs which main branch this repo has. The directory name does not
+# answer that: a worktree is rarely named after its repository.
+main_branch=""
+for candidate in ${GIT_MAIN_BRANCH:-} master main; do
+    if git rev-parse --verify --quiet \
+        "refs/remotes/$upstream_remote/$candidate" >/dev/null; then
+        main_branch="$candidate"
+        break
+    fi
+done
+[ -n "$main_branch" ] \
+    || die "no main branch found on '$upstream_remote' (set GIT_MAIN_BRANCH)"
+
+remotes="$upstream_remote"
+[ "$upstream_remote" = "origin" ] || remotes="upstream origin"
+
+log "Fetching remotes: $remotes"
+git fetch --prune --multiple $remotes
+
+upstream_ref="$upstream_remote/$main_branch"
+here="$(git rev-parse --show-toplevel)"
+holder="$(worktree_of_branch "$main_branch")"
+
+if [ -z "$holder" ]; then
+    log "Updating $main_branch from $upstream_ref (no worktree has it)"
+    git fetch . "refs/remotes/$upstream_ref:refs/heads/$main_branch"
+elif [ "$holder" = "$here" ]; then
+    log "Updating $main_branch from $upstream_ref (checked out here)"
+    git merge --ff-only "$upstream_ref"
+else
+    log "Updating $main_branch from $upstream_ref in worktree $holder"
+    git -C "$holder" merge --ff-only "$upstream_ref" \
+        || die "could not fast-forward $main_branch in $holder"
+fi
+
+if [ "$upstream_remote" != "origin" ]; then
+    log "Pushing to origin/$main_branch"
+    git push origin "$main_branch:$main_branch"
+fi
+
+log "Branches merged into $main_branch:"
+git branch --merged "$main_branch"
+log "Done. Still on $(git rev-parse --abbrev-ref HEAD)"
